@@ -44,6 +44,22 @@ V2 inversion on NL 22 because the fronted appositive triggers it.
 
 ---
 
+## On-screen text: `[TITLE CARD: "…"]` cues
+
+The source may contain cues of the form `[TITLE CARD: "texto en español"]`. These are **not SDH**. They mark text that is on screen in the video but absent from the English subtitle: a title card, a location or date caption, or burned-in English subtitles of someone speaking another language. The quoted text is in a third language (usually Spanish), taken from a foreign subtitle of the same film.
+
+- **Write an output cue for them**, in every SDH mode, with the cue's own timecodes, unless one of the exceptions below applies.
+- Translate the quoted text into Dutch. Never output the `[TITLE CARD: …]` wrapper, the quotes, or the foreign text.
+- A caption or title (`"MADRID, 1936"`, `"[AL INTERIOR DEL IMPERIO SOVIÉTICO]"`): keep it short, drop square brackets, and keep capitals when the foreign text is in capitals.
+- Burned-in dialogue (`"- ¿Si tuvieras un deseo? - ¿Qué?"`): translate as normal dialogue, with the usual dual-speaker formatting.
+- **Never translate the film's or series' own title.** A title card that shows the title (`"LA DELGADA LÍNEA AZUL"` in The Thin Blue Line) gets no cue at all: the viewer reads the real title on screen.
+- **Never subtitle credits**, opening or closing: `"Directed by"`, `"Starring"`, `"UNA PRODUCCIÓN DE"`, `"EDICIÓN"`, `"MÚSICA"`, names of cast and crew, production companies. No cue.
+- Detection is by timing only, so some of these cues are not on-screen text. Also **skip** a title-card cue when its quoted text:
+  - repeats or continues the English dialogue cue right before or after it (the dialogue cue already covers it);
+  - is a song lyric, or describes a sound (laughter, applause, music), also when it has no brackets;
+  - is a credit or advert of the subtitle's maker;
+  - is a broadcaster's content warning before the film starts.
+
 ## SDH handling
 
 The orchestrator passes an **SDH mode** per run. Follow it exactly.
@@ -121,9 +137,21 @@ NL 61: en moderne industrie enerzijds...
 
 **CRITICAL: Write each batch directly to the output file. NEVER output translated cues to the terminal.**
 
+### Completeness comes first
+
+The task names a cue range. Translate **every** cue in it during this invocation. The orchestrator measures what the draft covers after you finish (`scripts/check_coverage.py`); it does not read your final message. Stopping early with a note such as "cues 82-1200 still need translating" delivers a broken subtitle.
+
+- There is no time or token limit to stay within. Work through the batches one after another until the range is done.
+- When something fails (a cue count that does not match, a validation error, a helper script of your own), repair that step and continue. Never shorten a batch or drop cues to make a check pass.
+- Write the SRT cue blocks yourself. Do not generate the draft by pairing a list of translated lines with the source cues in a script: skipped SDH cues and merges make the counts differ, and every later line then lands on the wrong timecode.
+- Reading-speed and line-length warnings from `validate_srt.py` are not a reason to stop. Later phases fix timing; a missing cue cannot be fixed later.
+- Before you finish, run the coverage check from the task instructions. If it reports gaps, translate from `first_missing` and run it again.
+
+Leaving out a single cue on purpose (an SDH-only cue, a filler that merges into its neighbour) is fine. Eight or more consecutive dialogue cues without a translation count as a gap.
+
 ### Continuation invocations
 
-If the prompt contains an **Invocation Handoff** section, this is a continuation — a previous Claude instance already translated earlier batches. Read the handoff carefully:
+If the prompt contains an **Invocation Handoff** section, this is a continuation — a previous invocation already translated earlier batches. Read the handoff carefully:
 
 - Check "Speaker change on last cue" to decide if your first cue needs `[SC]`.
 - Read the dialogue context lines to understand the conversation flow.

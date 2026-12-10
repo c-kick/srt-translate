@@ -131,7 +131,7 @@ This installs `ffsubsync`, `webrtcvad`, `pysubs2`, and other dependencies into `
 ./scripts/orchestrate.sh /path/to/video.mkv
 ```
 
-The full pipeline uses the `claude` CLI by default. To run the same phase groups through Codex instead, pass `--agent codex` or the `--codex` shortcut. Claude-specific options such as `--effort` and `--budget-cap-usd` are ignored by the Codex backend. Claude model aliases like `sonnet` and `opus` are not mapped to GPT names; in Codex mode they display as `codex default` and no `--model` flag is passed unless you explicitly provide a non-Claude model name.
+The full pipeline uses the `claude` CLI by default. To run the same phase groups through Codex instead, pass `--agent codex` or the `--codex` shortcut. `--budget-cap-usd` is Claude-only and ignored by the Codex backend; `--effort` reaches Codex only when you pass it. Claude model aliases like `sonnet` and `opus` are not mapped to GPT names; in Codex mode they display as `codex default` and no `--model` flag is passed unless you explicitly provide a non-Claude model name.
 
 | Flag | Effect | Default |
 |---|---|---|
@@ -149,9 +149,10 @@ The full pipeline uses the `claude` CLI by default. To run the same phase groups
 | `--output-srt PATH` | Write the final Dutch subtitle somewhere other than `VIDEO_BASE.nl.srt` | unset |
 | `--source-ready` | Treat `--source-srt` as already synced and classified; skip setup and start at translation | off |
 | `--max-batches N` | Limit translation to N batches (testing) | 0 (unlimited) |
+| `--stop-after-translation` | End after Phase 2 and keep the draft in the work dir. Used by `evals/bench_codex_models.sh` to compare models. | off |
 | `--agent claude\|codex` | Choose the headless agent backend | `claude` |
 | `--codex` | Shortcut for `--agent codex` | off |
-| `--effort LEVEL` | Thinking effort per invocation: `low`, `medium`, `high`, `xhigh`, `max`. Ignored by Codex. | `medium` (pinned — not inherited from CLI default) |
+| `--effort LEVEL` | Thinking effort per invocation: `low`, `medium`, `high`, `xhigh`, `max`. Codex uses the effort from its own config unless this flag is given. | `medium` for Claude (pinned — not inherited from CLI default) |
 | `--budget-cap-usd AMOUNT` | Hard cost cap applied **per Claude invocation**. Ignored by Codex. If exceeded, that invocation aborts and the phase fails. Scope: setup = 1 invocation, translation = 1 invocation per group of up to 6 batches (~1200 cues), post-processing = 3 invocations. Historical per-invocation costs are in `logs/srt-translate/cost_log.jsonl`. | **uncapped** |
 | `--model MODEL` | Override the model for all phases. In Claude mode, accepts aliases (`sonnet`, `opus`, `haiku`) or a pinned Claude model ID. In Codex mode, pass an actual Codex/OpenAI model name; Claude aliases are ignored and Codex uses its configured default. Per-phase control via `MODEL_SETUP`, `MODEL_TRANSLATE`, `MODEL_POST` env vars or the per-phase flags below. | `sonnet` (setup/post), `opus` (translation) for Claude; `codex default` for Codex |
 | `--model-setup MODEL` | Override the model for Phases 0–1 only. Wins over `--model` and the `MODEL_SETUP` env var. | unset — falls back to `--model` / env / default |
@@ -237,6 +238,8 @@ For individual phases or review tasks, invoke your agent directly with the relev
 | 0a | OCR extraction (optional, for burned-in subs) | — |
 | 0 | Source sync via ffsubsync + WebRTC VAD | — |
 | 0b | Title card detection — fetches a foreign subtitle from OpenSubtitles by IMDb ID only, then compares it with the English source locally (requires `OPENSUBTITLES_API_KEY`) | — |
+
+Phase 0b also runs with `--source-ready` (the Bazarr sidecar's mode); there the detected cues go into a copy of the source in the work dir and the given source file stays as it is. For an episode the series' IMDb ID comes from `tvshow.nfo` in the show folder, with season and episode from the filename. `--foreign-srt PATH` uses a subtitle you supply instead of fetching one. `scripts/fetch_foreign_subtitle.py tt1234567 [--season N --episode N] --list` shows which languages OpenSubtitles has; when it has none, no on-screen text can be found this way.
 | 1 | Content classification (documentary / drama / comedy / fast-unscripted) | Sonnet |
 | 2 | Translation — the selected agent translates in batches of 200 cues and removes SDH by default *(skipped in `--polish` mode)* | **Opus** |
 | 3 | Structural fix (line length, overlaps, gap violations) | Sonnet |
@@ -268,7 +271,55 @@ Title-card detection is split into two steps so approval reviewers can judge the
 - No semicolons or exclamation marks (per Auteursbond)
 - Dual-speaker cues: second speaker line only gets a dash
 
+## Completeness guard
+
+A translation agent can stop partway, write "the rest still needs translating" and exit cleanly. The orchestrator therefore never trusts the agent's own report. `scripts/check_coverage.py` compares the draft with the source by time: a source cue is covered when a translated cue overlaps it. SDH-only cues are not required (unless `--keep-sdh`), and a few omitted cues are normal. Eight or more consecutive dialogue cues without a translation are a gap.
+
+- **During translation** the orchestrator checks the draft after every agent invocation and re-invokes the agent for the first missing stretch. It logs `WARNING: Agent stopped early` each time. It gives up after two consecutive invocations that add nothing (`MAX_STALLED_INVOCATIONS`).
+- **The agent** gets the same check as its last instruction and must run it until it exits 0.
+- **Before post-processing**: an incomplete draft ends the run with `Pipeline complete (PARTIAL — translation incomplete)` and exit status 3. No output subtitle is written; the draft stays in the work dir. `--resume` continues from what the draft covers.
+- **After post-processing** the final output is checked the same way. Lost cues end the run with `Pipeline complete (PARTIAL — output does not cover the source)` and exit status 3.
+
+Every check writes one `COVERAGE {json}` line to the log with the counts and the missing stretches (cue numbers and timecodes).
+
+The same check compares volume, which does not depend on timing lining up:
+
+| Signal | Incomplete when | Complete translations measure | Broken ones measured |
+|---|---|---|---|
+| Gaps | 8+ consecutive dialogue cues without an overlapping translated cue | 0 | 1–4 |
+| Text volume | translated letters under 55% of the source's | 72–114% | 14–47% |
+| Cue count | translated cues under 40% of the source's dialogue cues | 55–89% | 13–33% |
+| Thin stretches | a 5-minute window with under 30% of the source's text | 0 | 6–19 |
+
+The last two columns come from `evals/coverage_survey.py` on the library (December 2026). Cue count on its own is a weak signal: merging routinely brings a complete Dutch subtitle down to two thirds of the source's cue count, so 500 Dutch cues against 800 source cues is normal. Text volume separates complete from broken much more sharply. The report's `reasons` field lists which signals failed.
+
+```sh
+python3 evals/coverage_survey.py /path/to/videos --only-incomplete   # audit a folder
+```
+
+The survey also flags Dutch subtitles that did not come from this pipeline (forced subtitles for foreign-language scenes only, or a file timed for another release), so read its output as a list to look at.
+
+```sh
+python3 scripts/check_coverage.py source.en.srt translated.nl.srt        # exit 0 complete, 1 incomplete
+```
+
+A run without `--resume` starts from an empty draft; a draft left by an earlier run is discarded.
+
+### Comparing Codex models
+
+Codex's default model changes with Codex updates, and models differ in how reliably they finish a long translation. To compare models on the translation phase of one subtitle:
+
+```sh
+JOBS=3 evals/bench_codex_models.sh film.mkv film.en.srt /tmp/bench 3 gpt-6.2-sol gpt-6.2-astra gpt-6.1-sol
+```
+
+This translates the first 3 batches (600 cues) once per model and prints a table: complete or not, invocations needed, how often the agent stopped early, wall time, tokens and `validate_srt.py` figures. Each run spends Codex quota. Pin the model you choose with `--model` (all phases) or `--model-translation`.
+
 ## Troubleshooting
+
+### Run ends with `Pipeline complete (PARTIAL — translation incomplete)`
+
+The agent stopped making progress before the source was covered. The `COVERAGE` line above the marker lists what is missing. Re-run with `--resume` to continue from the draft, or with another model (`--model`). If the same stretch stays untranslated with every model, look at the source cues in that range: a long run of untagged sound descriptions or lyrics can look like dialogue to the check; raise `COVERAGE_GAP_MIN` for that run.
 
 ### Setup phase finishes but no checkpoint file is written
 

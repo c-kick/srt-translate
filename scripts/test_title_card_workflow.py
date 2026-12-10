@@ -457,5 +457,95 @@ Madrid, 1936
         self.assertIn("strip UTF-8 BOM", orchestrator)
 
 
+class SkippedCueTest(unittest.TestCase):
+    def test_skip_marked_cues_are_removed_and_the_rest_renumbered(self):
+        sys.path.insert(0, str(SCRIPTS))
+        from drop_skipped_cues import drop_skipped
+        from srt_utils import parse_srt_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing.nl.srt"
+            path.write_text(
+                "1\n00:00:39,000 --> 00:00:44,000\n[SKIP]\n\n"
+                "2\n00:05:47,000 --> 00:05:50,000\nDader gezocht\n\n"
+                "3\n01:50:40,000 --> 01:50:44,000\n<i>[skip]</i>\n\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(drop_skipped(str(path)), 2)
+            cues, _ = parse_srt_file(str(path))
+            self.assertEqual([(cue.index, cue.text) for cue in cues], [(1, "Dader gezocht")])
+
+    def test_translator_is_told_never_to_translate_titles_or_credits(self):
+        workflow = (ROOT / "base" / "workflow-translate.md").read_text()
+        orchestrator = (SCRIPTS / "orchestrate.sh").read_text()
+        self.assertIn("Never translate the film's or series' own title", workflow)
+        self.assertIn("Never subtitle credits", workflow)
+        self.assertIn("never translate a title", orchestrator)
+        self.assertIn('"Directed by", "Starring"', orchestrator)
+
+
+class DetectorQualityTest(unittest.TestCase):
+    """What the detector leaves out, and when it distrusts the foreign file."""
+
+    def setUp(self):
+        sys.path.insert(0, str(SCRIPTS))
+
+    def cues(self, starts, text="Line {n}", speed=1.0, offset=0):
+        from srt_utils import Subtitle
+        return [
+            Subtitle(index=n, start_ms=round(s * speed) + offset, end_ms=round((s + 2000) * speed) + offset,
+                     text=text.format(n=n))
+            for n, s in enumerate(starts, start=1)
+        ]
+
+    def test_noise_is_named(self):
+        from detect_title_cards import noise_reason
+        self.assertEqual(noise_reason("♪ Todo lo que quiero ♪"), "lyrics")
+        self.assertEqual(noise_reason("# Gdybym ci powiedział"), "lyrics")
+        self.assertEqual(noise_reason("[RISAS]"), "sound description")
+        self.assertEqual(noise_reason("<b>UNSOLOCLIC.INFO PRESENTA</b>"), "subtitle credits")
+        self.assertEqual(noise_reason("Subtitrare: Ericcon"), "subtitle credits")
+        self.assertIsNone(noise_reason("MADRID, 1936"))
+        self.assertIsNone(noise_reason("- ¿Si tuvieras un deseo? - ¿Qué?"))
+
+    def test_caption_is_found_and_lyrics_and_credits_are_left_out(self):
+        from detect_title_cards import find_title_cards
+        from srt_utils import Subtitle
+        english = self.cues(range(60000, 360000, 5000))
+        foreign = self.cues(range(60000, 360000, 5000), text="Línea {n}")
+        foreign += [
+            Subtitle(index=901, start_ms=10000, end_ms=13000, text="MADRID, 1936"),
+            Subtitle(index=902, start_ms=20000, end_ms=23000, text="♪ La canción ♪"),
+            Subtitle(index=903, start_ms=30000, end_ms=33000, text="Subtítulos: alguien"),
+        ]
+        stats = {}
+        found = find_title_cards(english, foreign, stats=stats)
+        self.assertEqual([cue.text for cue in found], ["MADRID, 1936"])
+        self.assertEqual(stats["dropped"], {"lyrics": 1, "subtitle credits": 1})
+
+    def test_foreign_subtitle_for_a_25_fps_copy_is_stretched_to_fit(self):
+        from detect_title_cards import find_title_cards
+        from srt_utils import Subtitle
+        starts = list(range(60000, 3600000, 30000))
+        english = self.cues(starts)
+        foreign = self.cues(starts, text="Línea {n}", speed=23.976 / 25)
+        foreign.append(Subtitle(index=999, start_ms=10000, end_ms=13000, text="MADRID, 1936"))
+        stats = {}
+        found = find_title_cards(english, foreign, stats=stats)
+        self.assertEqual([cue.text for cue in found], ["MADRID, 1936"])
+        self.assertAlmostEqual(stats["speed_ratio"], 25 / 23.976, places=3)
+
+    def test_foreign_subtitle_of_another_cut_is_rejected(self):
+        import random
+        from detect_title_cards import find_title_cards
+        rng = random.Random(7)
+        english = self.cues(range(60000, 660000, 5000))
+        foreign = self.cues([s + rng.randint(1500, 3500) * rng.choice((1, -1)) + (s // 60000) * 700
+                             for s in range(60000, 660000, 5000)], text="Línea {n}")
+        stats = {}
+        self.assertEqual(find_title_cards(english, foreign, stats=stats), [])
+        self.assertIn("another cut", stats["rejected"])
+
+
 if __name__ == "__main__":
     unittest.main()

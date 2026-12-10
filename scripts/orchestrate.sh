@@ -45,7 +45,18 @@ MODEL_POST="${MODEL_POST:-sonnet}"
 
 # Max cues per translation batch before forcing a context-clearing sub-invocation
 BATCH_SIZE=200
-MAX_BATCHES_PER_INVOCATION=6
+MAX_BATCHES_PER_INVOCATION="${MAX_BATCHES_PER_INVOCATION:-6}"
+
+# Translation completeness guard. An agent can stop early, report "incomplete"
+# and still exit 0, so progress is measured on the draft (check_coverage.py)
+# and the agent is re-invoked for whatever is still missing.
+# Give up after this many consecutive invocations that add no translated cues.
+MAX_STALLED_INVOCATIONS="${MAX_STALLED_INVOCATIONS:-2}"
+# Consecutive untranslated dialogue cues that count as a gap.
+COVERAGE_GAP_MIN="${COVERAGE_GAP_MIN:-8}"
+# Exit status when the pipeline ends with an incomplete translation.
+EXIT_PARTIAL=3
+TRANSLATION_COMPLETE=true
 
 # ─── Argument parsing ──────────────────────────────────────────────────────
 
@@ -59,13 +70,16 @@ KEEP_SDH=false
 KEEP_WORK=false
 NO_EMBEDDED=false  # if true: skip embedded-subtitle extraction, force external .en.srt
 MAX_BATCHES=0  # 0 = unlimited
+STOP_AFTER_TRANSLATION=false  # --stop-after-translation: end after Phase 2, keep the draft
 VIDEO_FILE=""
 SOURCE_SRT_OVERRIDE=""
 OUTPUT_SRT_OVERRIDE=""
 SOURCE_LANGUAGE="English"
 SOURCE_READY=false
+FOREIGN_SRT_OVERRIDE=""
 AGENT="claude"     # claude by default; set via --agent codex or --codex to use Codex
-EFFORT="medium"    # passed to claude -p --effort (low|medium|high|xhigh|max). Ignored by Codex.
+EFFORT="medium"    # passed to claude -p --effort (low|medium|high|xhigh|max). Codex gets it only when --effort is given.
+EFFORT_SET=false
 BUDGET_CAP_USD=""  # passed to claude -p --max-budget-usd, per invocation. Ignored by Codex.
 MODEL_OVERRIDE=""  # if set, overrides MODEL_SETUP/TRANSLATE/POST
 MODEL_SETUP_OVERRIDE=""      # --model-setup: wins over --model and env var
@@ -87,8 +101,10 @@ while [[ $# -gt 0 ]]; do
         --source-language) SOURCE_LANGUAGE="$2"; shift 2 ;;
         --output-srt)   OUTPUT_SRT_OVERRIDE="$2"; shift 2 ;;
         --source-ready) SOURCE_READY=true; shift ;;
+        --foreign-srt) FOREIGN_SRT_OVERRIDE="$2"; shift 2 ;;
         --max-batches)  MAX_BATCHES="$2"; shift 2 ;;
-        --effort)       EFFORT="$2"; shift 2 ;;
+        --effort)       EFFORT="$2"; EFFORT_SET=true; shift 2 ;;
+        --stop-after-translation) STOP_AFTER_TRANSLATION=true; shift ;;
         --budget-cap-usd) BUDGET_CAP_USD="$2"; shift 2 ;;
         --agent)        AGENT="$2"; shift 2 ;;
         --codex)        AGENT="codex"; shift ;;
@@ -120,9 +136,15 @@ while [[ $# -gt 0 ]]; do
             echo "                  Source subtitle language for translation prompts. Default: English"
             echo "  --output-srt PATH"
             echo "                  Write final Dutch subtitle here instead of VIDEO_BASE.nl.srt."
+            echo "  --foreign-srt PATH"
+            echo "                  Use this other-language subtitle (e.g. Spanish) to find on-screen text,"
+            echo "                  instead of fetching one from OpenSubtitles by IMDb ID."
             echo "  --source-ready  Treat --source-srt as already synced/classified input; skip setup and start at translation."
             echo "  --max-batches N Limit translation to N batches (for testing)"
-            echo "  --effort LEVEL  Thinking effort: low|medium|high|xhigh|max (applies to every invocation)"
+            echo "  --stop-after-translation"
+            echo "                  End after Phase 2 and keep the draft in the work dir (for comparing models)."
+            echo "  --effort LEVEL  Thinking effort: low|medium|high|xhigh|max (applies to every invocation)."
+            echo "                  Codex uses the effort from its own config unless this flag is given."
             echo "  --agent AGENT   Agent backend to use: claude or codex. Default: claude"
             echo "  --codex         Convenience alias for --agent codex"
             echo "  --budget-cap-usd AMOUNT"
@@ -199,6 +221,10 @@ if [[ -n "$OUTPUT_SRT_OVERRIDE" ]]; then
 fi
 
 mkdir -p "$LOG_DIR" "$BATCH_CONTEXT_DIR" "$WORK_DIR"
+
+# Extracted audio for the VAD scripts goes in the work dir, not in /tmp
+# (often a tmpfs: RAM that counts against the caller's memory limit).
+export SRT_AUDIO_CACHE_DIR="$WORK_DIR"
 
 # ─── Skill file paths ──────────────────────────────────────────────────────
 
@@ -286,6 +312,26 @@ effective_model_label() {
     fi
 }
 
+# For an episode file (…S01E02…): "SERIES_IMDB_ID SEASON EPISODE", with the
+# series' IMDb ID read from the tvshow.nfo that Sonarr/Kodi keep in the show
+# folder. Empty when this is not an episode or no ID is on disk.
+extract_episode_ref() {
+    local name
+    name="$(basename "$VIDEO_FILE")"
+    [[ "$name" =~ [Ss]([0-9]{1,2})[Ee]([0-9]{1,3}) ]] || return 0
+    local season=$((10#${BASH_REMATCH[1]})) episode=$((10#${BASH_REMATCH[2]}))
+    local dir nfo id
+    for dir in "$VIDEO_DIR" "$(dirname "$VIDEO_DIR")"; do
+        nfo="$dir/tvshow.nfo"
+        [[ -f "$nfo" ]] || continue
+        id="$(grep -o -i -E 'tt[0-9]{6,}' "$nfo" | head -1 || true)"
+        if [[ -n "$id" ]]; then
+            echo "${id#tt} $season $episode"
+            return 0
+        fi
+    done
+}
+
 extract_imdb_id() {
     local name
     name="$(basename "$VIDEO_FILE")"
@@ -336,22 +382,13 @@ write_source_ready_checkpoint() {
 - **Source language:** ${SOURCE_LANGUAGE}
 - **Source type:** external ready source SRT
 - **Sync method:** skipped (--source-ready)
-- **Title cards:** skipped (--source-ready source is timing/content authority)
+- **Title cards:** not checked yet
 
 ## Terminology
-- Michail Gorbatsjov
-- Michail Sergejevitsj Gorbatsjov
-- Raisa Gorbatsjova
-- Werner Herzog
-- Sovjet-Unie
-- Koude Oorlog
-- glasnost
-- perestrojka
+- None yet. Build the glossary from the source while translating.
 
 ## Register
-- Historical/biographical documentary with narration, archival material, and interview segments.
-- Use clear, formal documentary Dutch for narration.
-- Use respectful spoken Dutch for interviews with Gorbatsjov and political figures.
+- Not analysed (--source-ready skips setup). Derive register from the source itself.
 - Translate from ${SOURCE_LANGUAGE} to Dutch; do not assume the source is English.
 EOF
 
@@ -576,6 +613,9 @@ invoke_codex() {
             extra_args+=(--model "$model")
             ;;
     esac
+    if $EFFORT_SET; then
+        extra_args+=(-c "model_reasoning_effort=\"${EFFORT}\"")
+    fi
 
     local output_file
     output_file="$(mktemp "${LOG_DIR}/codex_result_XXXXXX.tmp")"
@@ -628,41 +668,64 @@ run_title_card_detection() {
         return 0
     fi
 
-    local imdb_id
-    imdb_id="$(extract_imdb_id)"
-    if [[ -z "$imdb_id" ]]; then
-        log "Title cards skipped: no IMDb ID found in video filename."
-        checkpoint_set "Title cards" "skipped (no IMDb ID found in filename)"
-        return 0
-    fi
-
     local foreign_srt="${WORK_DIR}/foreign.srt"
     local title_cards_srt="${WORK_DIR}/title_cards.srt"
     rm -f "$title_cards_srt"
+    local imdb_id=""
+    local card_origin=""
 
-    local fetch_status=0
-    # Privacy boundary: fetch by IMDb ID only; local paths stay out of OpenSubtitles.
-    "$SKILL_DIR/scripts/run-venv.sh" "$SKILL_DIR/scripts/fetch_foreign_subtitle.py" \
-        "$imdb_id" \
-        --output "$foreign_srt" \
-        --timeout 15 || fetch_status=$?
+    if [[ -n "$FOREIGN_SRT_OVERRIDE" ]]; then
+        if [[ ! -s "$FOREIGN_SRT_OVERRIDE" ]]; then
+            log "Title cards skipped: --foreign-srt file not found or empty: $FOREIGN_SRT_OVERRIDE"
+            checkpoint_set "Title cards" "skipped (--foreign-srt file not found or empty)"
+            return 0
+        fi
+        cp "$FOREIGN_SRT_OVERRIDE" "$foreign_srt"
+        card_origin="from the --foreign-srt subtitle"
+        log "Title cards: comparing with the given foreign subtitle: $FOREIGN_SRT_OVERRIDE"
+    else
+        local -a episode_args=()
+        local episode_ref
+        episode_ref="$(extract_episode_ref)"
+        if [[ -n "$episode_ref" ]]; then
+            local ref_season ref_episode
+            read -r imdb_id ref_season ref_episode <<< "$episode_ref"
+            episode_args=(--season "$ref_season" --episode "$ref_episode")
+            card_origin="series IMDb ID: tt${imdb_id}, S${ref_season}E${ref_episode}"
+        else
+            imdb_id="$(extract_imdb_id)"
+            card_origin="IMDb ID: tt${imdb_id}"
+        fi
+        if [[ -z "$imdb_id" ]]; then
+            log "Title cards skipped: no IMDb ID found in video filename or tvshow.nfo."
+            checkpoint_set "Title cards" "skipped (no IMDb ID found in filename or tvshow.nfo)"
+            return 0
+        fi
 
-    if [[ ! -s "$foreign_srt" ]]; then
-        case "$fetch_status" in
-            1)
-                log "Title cards skipped: no usable foreign subtitle found for tt${imdb_id}."
-                checkpoint_set "Title cards" "skipped (IMDb ID found: tt${imdb_id}; no usable foreign subtitle found)"
-                ;;
-            2)
-                log "Title cards skipped: OpenSubtitles unavailable or API key not configured."
-                checkpoint_set "Title cards" "skipped (IMDb ID found: tt${imdb_id}; OpenSubtitles unavailable or API key not configured)"
-                ;;
-            *)
-                log "Title cards skipped: foreign subtitle fetch failed with status ${fetch_status}."
-                checkpoint_set "Title cards" "skipped (IMDb ID found: tt${imdb_id}; foreign subtitle fetch failed: ${fetch_status})"
-                ;;
-        esac
-        return 0
+        local fetch_status=0
+        # Privacy boundary: fetch by IMDb ID only; local paths stay out of OpenSubtitles.
+        "$SKILL_DIR/scripts/run-venv.sh" "$SKILL_DIR/scripts/fetch_foreign_subtitle.py" \
+            "$imdb_id" \
+            --output "$foreign_srt" \
+            --timeout 15 "${episode_args[@]}" || fetch_status=$?
+
+        if [[ ! -s "$foreign_srt" ]]; then
+            case "$fetch_status" in
+                1)
+                    log "Title cards skipped: no usable foreign subtitle found for ${card_origin}."
+                    checkpoint_set "Title cards" "skipped (${card_origin}; no usable foreign subtitle found)"
+                    ;;
+                2)
+                    log "Title cards skipped: OpenSubtitles unavailable or API key not configured."
+                    checkpoint_set "Title cards" "skipped (${card_origin}; OpenSubtitles unavailable or API key not configured)"
+                    ;;
+                *)
+                    log "Title cards skipped: foreign subtitle fetch failed with status ${fetch_status}."
+                    checkpoint_set "Title cards" "skipped (${card_origin}; foreign subtitle fetch failed: ${fetch_status})"
+                    ;;
+            esac
+            return 0
+        fi
     fi
 
     local detect_status=0
@@ -674,10 +737,10 @@ run_title_card_detection() {
     if [[ ! -s "$title_cards_srt" ]]; then
         if [[ "$detect_status" -eq 2 ]]; then
             log "Title cards skipped: detector could not parse subtitle files."
-            checkpoint_set "Title cards" "skipped (IMDb ID found: tt${imdb_id}; detector parse error)"
+            checkpoint_set "Title cards" "skipped (${card_origin}; detector parse error)"
         else
             log "Title cards: none detected from foreign subtitle."
-            checkpoint_set "Title cards" "none detected (IMDb ID found: tt${imdb_id}; foreign subtitle fetched)"
+            checkpoint_set "Title cards" "none detected (${card_origin}; foreign subtitle fetched)"
         fi
         return 0
     fi
@@ -685,7 +748,7 @@ run_title_card_detection() {
     local cards_count
     cards_count="$(count_cues "$title_cards_srt")"
     if [[ "$mode" == "detect-only" ]]; then
-        checkpoint_set "Title cards" "${cards_count} found for augment mode, not merged into source (IMDb ID: tt${imdb_id})"
+        checkpoint_set "Title cards" "${cards_count} found for augment mode, not merged into source (${card_origin})"
         log "Title cards detected for augment mode: ${cards_count}; source left unchanged."
     else
         "$SKILL_DIR/scripts/run-venv.sh" "$SKILL_DIR/scripts/merge_title_cards.py" \
@@ -695,8 +758,52 @@ run_title_card_detection() {
         local source_count
         source_count="$(count_cues "$SOURCE_SRT")"
         checkpoint_set "Source cues" "$source_count"
-        checkpoint_set "Title cards" "${cards_count} found and merged into source (IMDb ID: tt${imdb_id})"
+        checkpoint_set "Title cards" "${cards_count} found and merged into source (${card_origin})"
         log "Title cards merged: ${cards_count}; source now has ${source_count} cues."
+    fi
+}
+
+# --source-ready skips the agent's setup phase, but on-screen text still has
+# to be found: an English subtitle of an English production has no cues for
+# title cards, locations or burned-in subtitles of foreign speech. Detection
+# is a script, not an agent step, so it runs here too. The caller's source
+# file is left untouched: the cues are merged into a copy in the work dir.
+run_source_ready_title_cards() {
+    if [[ "$SOURCE_LANGUAGE" != "English" ]]; then
+        log "Title cards skipped: source language is ${SOURCE_LANGUAGE}; source subtitle is treated as complete."
+        checkpoint_set "Title cards" "skipped (source language is ${SOURCE_LANGUAGE}; source subtitle is treated as complete)"
+        return 0
+    fi
+    if $POLISH; then
+        return 0
+    fi
+    if $AUGMENT_MISSING; then
+        # Augment mode runs setup, and with it detection, itself.
+        return 0
+    fi
+
+    local original_source="$SOURCE_SRT"
+    local working_source="${WORK_DIR}/source_with_title_cards.en.srt"
+
+    # A resumed run keeps translating against the source the draft was made from.
+    if ($RESUME || [[ -n "$START_PHASE" ]]) && [[ -s "$working_source" ]]; then
+        SOURCE_SRT="$working_source"
+        checkpoint_set "Source" "$SOURCE_SRT"
+        checkpoint_set "Source cues" "$(count_cues "$SOURCE_SRT")"
+        checkpoint_set "Title cards" "already merged into work copy of the source"
+        log "Title cards: reusing source copy with title cards: $working_source"
+        return 0
+    fi
+
+    cp "$original_source" "$working_source"
+    SOURCE_SRT="$working_source"
+    run_title_card_detection
+    if grep -q '\[TITLE CARD:' "$working_source"; then
+        checkpoint_set "Source" "$SOURCE_SRT"
+        log "Translating from source copy with title cards: $working_source"
+    else
+        SOURCE_SRT="$original_source"
+        rm -f "$working_source"
     fi
 }
 
@@ -777,6 +884,48 @@ EOF
 
 # ─── Phase Group: Translation (Phase 2) ────────────────────────────────────
 
+# Coverage of SOURCE_SRT by a translated file, cues START..END.
+# Prints one line: complete first_missing gap_end covered required pct
+# ("-" for no gap). Extra arguments go to check_coverage.py.
+coverage_summary() {
+    local file="$1" start="$2" end="$3"
+    shift 3
+    local sdh=()
+    $KEEP_SDH && sdh=(--keep-sdh)
+    python3 "${SKILL_DIR}/scripts/check_coverage.py" "$SOURCE_SRT" "$file" \
+        --start "$start" --end "$end" --gap-min "$COVERAGE_GAP_MIN" \
+        "${sdh[@]}" --summary-line "$@" || true
+}
+
+# Same check as one line of JSON, for the log (the sidecar reads it).
+coverage_json() {
+    local file="$1" start="$2" end="$3"
+    shift 3
+    local sdh=()
+    $KEEP_SDH && sdh=(--keep-sdh)
+    python3 "${SKILL_DIR}/scripts/check_coverage.py" "$SOURCE_SRT" "$file" \
+        --start "$start" --end "$end" --gap-min "$COVERAGE_GAP_MIN" \
+        "${sdh[@]}" --compact "$@" || true
+}
+
+# Last source cue the run must cover (--max-batches shortens it for testing).
+coverage_limit_cue() {
+    local source_cues
+    source_cues="$(count_cues "$SOURCE_SRT")"
+    if [[ "$MAX_BATCHES" -gt 0 && $(( MAX_BATCHES * BATCH_SIZE )) -lt "$source_cues" ]]; then
+        echo $(( MAX_BATCHES * BATCH_SIZE ))
+    else
+        # Cue indices, not counts, bound the range; a huge end means "to the last cue".
+        echo 999999
+    fi
+}
+
+# The two most recently written batch context files, oldest first.
+recent_batch_contexts() {
+    find "$BATCH_CONTEXT_DIR" -maxdepth 1 -name 'batch*context*.md' -printf '%T@ %p\n' 2>/dev/null \
+        | sort -n | tail -n "${1:-2}" | cut -d' ' -f2-
+}
+
 run_translation() {
     log "═══ Phase Group: Translation (Phase 2) ═══"
 
@@ -818,64 +967,99 @@ run_translation() {
         log "Capping total batches from $total_batches to $MAX_BATCHES (--max-batches)"
         total_batches="$MAX_BATCHES"
     fi
-    local start_batch=1
+    local limit_cue=$(( total_batches * BATCH_SIZE ))
+    [[ $limit_cue -gt $source_cues ]] && limit_cue=$source_cues
 
-    # Check if resuming mid-translation
-    local batches_done
-    batches_done="$(checkpoint_get "Batches completed" | grep -oP '^\d+' || echo "0")"
+    local draft="${WORK_DIR}/draft.nl.srt"
 
-    # Fallback: derive from "Last translated cue" if "Batches completed" is missing
-    if [[ "$batches_done" -eq 0 ]]; then
-        local last_cue
-        last_cue="$(checkpoint_get "Last translated cue" | grep -oP '^\d+' || echo "0")"
-        if [[ "$last_cue" -gt 0 ]]; then
-            batches_done=$(( last_cue / BATCH_SIZE ))
-            log "Derived batches done from last translated cue ${last_cue}: ${batches_done}"
+    # A new run starts from an empty draft. --resume and --phase 2 continue
+    # from whatever the draft already covers.
+    if ! $RESUME && [[ -z "$START_PHASE" ]]; then
+        if [[ -s "$draft" ]]; then
+            log "Discarding draft from an earlier run ($(count_cues "$draft") cues). Use --resume to continue it."
         fi
+        rm -f "$draft" "$HANDOFF_FILE"
+        rm -f "$BATCH_CONTEXT_DIR"/batch*context*.md
     fi
 
-    # Fallback: find highest-numbered batch context file
-    if [[ "$batches_done" -eq 0 ]]; then
-        local highest_batch
-        highest_batch="$(find "$BATCH_CONTEXT_DIR" -name 'batch*_context.md' -printf '%f\n' 2>/dev/null \
-            | grep -oP '\d+' | sort -n | tail -1 || true)"
-        if [[ -n "$highest_batch" && "$highest_batch" -gt 0 ]]; then
-            batches_done="$highest_batch"
-            log "Derived batches done from context files: ${batches_done} (highest batch context found)"
+    log "Source cues: $source_cues | Total batches: $total_batches"
+
+    # Progress is measured on the draft, never on what the agent reports.
+    # Each pass translates the first missing stretch; the loop ends when the
+    # source is covered or the agent stops making progress.
+    local max_invocations=$(( total_batches * 2 + 4 ))
+    local invocations=0
+    local stalled=0
+    local covered_prev=0
+    local prev_cue_end=0
+    TRANSLATION_COMPLETE=false
+
+    while true; do
+        local cov_complete first_missing gap_end covered required pct
+        read -r cov_complete first_missing gap_end covered required pct \
+            <<<"$(coverage_summary "$draft" 1 "$limit_cue" --tolerance-ms 0 --sort)"
+        [[ "$cov_complete" == "true" || "$cov_complete" == "false" ]] \
+            || die "Coverage check failed for ${draft}"
+
+        if [[ "$first_missing" == "-" ]]; then
+            [[ "$cov_complete" == "true" ]] && TRANSLATION_COMPLETE=true
+            break
         fi
-    fi
 
-    if [[ "$batches_done" -gt 0 ]]; then
-        start_batch=$(( batches_done + 1 ))
-        log "Resuming from batch $start_batch (${batches_done} already done)"
-    fi
+        local stopped_early=false
+        if [[ $invocations -gt 0 ]]; then
+            [[ "$first_missing" -le "$prev_cue_end" ]] && stopped_early=true
+            if [[ "$covered" -le "$covered_prev" ]]; then
+                stalled=$(( stalled + 1 ))
+                log "WARNING: Invocation ${invocations} added no translated cues (${stalled} of ${MAX_STALLED_INVOCATIONS} allowed)"
+            else
+                stalled=0
+            fi
+            if $stopped_early; then
+                log "WARNING: Agent stopped early — draft covers ${covered}/${required} cues (${pct}%), cue ${first_missing} onwards still missing. Re-invoking."
+            fi
+            if [[ $stalled -ge $MAX_STALLED_INVOCATIONS ]]; then
+                log "ERROR: Translation stalled at cue ${first_missing} after ${invocations} invocations"
+                break
+            fi
+            if [[ $invocations -ge $max_invocations ]]; then
+                log "ERROR: Translation still incomplete after ${invocations} invocations (limit ${max_invocations})"
+                break
+            fi
+        fi
+        covered_prev="$covered"
 
-    log "Source cues: $source_cues | Total batches: $total_batches | Starting: $start_batch"
-
-    # Process batches in groups of MAX_BATCHES_PER_INVOCATION
-    local current_batch=$start_batch
-    while [[ $current_batch -le $total_batches ]]; do
+        local current_batch=$(( (first_missing - 1) / BATCH_SIZE + 1 ))
         local end_of_group=$(( current_batch + MAX_BATCHES_PER_INVOCATION - 1 ))
         [[ $end_of_group -gt $total_batches ]] && end_of_group=$total_batches
 
-        local cue_start=$(( (current_batch - 1) * BATCH_SIZE + 1 ))
+        local cue_start="$first_missing"
         local cue_end=$(( end_of_group * BATCH_SIZE ))
-        [[ $cue_end -gt $source_cues ]] && cue_end=$source_cues
+        [[ $cue_end -gt $limit_cue ]] && cue_end=$limit_cue
+        # A gap that ends before the group does has translated cues after it.
+        local filling_gap=false
+        if [[ "$gap_end" -lt "$cue_end" ]]; then
+            cue_end="$gap_end"
+            filling_gap=true
+        fi
+        prev_cue_end="$cue_end"
+        invocations=$(( invocations + 1 ))
 
-        log "── Translation invocation: batches ${current_batch}-${end_of_group} (cues ${cue_start}-${cue_end}) ──"
+        local first_invocation=false
+        [[ ! -s "$draft" ]] && first_invocation=true
 
-        # Gather batch context from previous invocations (last 2 summaries)
+        log "── Translation invocation ${invocations}: batches ${current_batch}-${end_of_group} (cues ${cue_start}-${cue_end}) ──"
+
+        # Batch context from earlier work (two most recent summaries)
         local prev_context=""
-        for (( b = current_batch - 2; b < current_batch; b++ )); do
-            local ctx_file="${BATCH_CONTEXT_DIR}/batch${b}_context.md"
-            if [[ -f "$ctx_file" ]]; then
-                prev_context+="$(cat "$ctx_file")"$'\n\n'
-            fi
-        done
+        local ctx_file
+        while IFS= read -r ctx_file; do
+            [[ -f "$ctx_file" ]] && prev_context+="$(cat "$ctx_file")"$'\n\n'
+        done < <(recent_batch_contexts 2)
 
-        # Load invocation handoff from previous group (if continuation)
+        # Load invocation handoff from the previous invocation (if continuation)
         local handoff_context=""
-        if [[ $current_batch -gt 1 ]]; then
+        if ! $first_invocation; then
             if [[ -f "$HANDOFF_FILE" ]]; then
                 handoff_context="$(cat "$HANDOFF_FILE")"
                 log "Loaded invocation handoff from previous group"
@@ -890,7 +1074,8 @@ run_translation() {
             glossary_content="$(cat "$GLOSSARY_FILE")"
         fi
 
-        invoke_agent --model "$MODEL_TRANSLATE" --heartbeat-file "${WORK_DIR}/draft.nl.srt" "Translation batches ${current_batch}-${end_of_group}" \
+        local agent_status=0
+        invoke_agent --model "$MODEL_TRANSLATE" --heartbeat-file "$draft" "Translation cues ${cue_start}-${cue_end}" \
             "$SHARED_CONSTRAINTS" \
             "$WORKFLOW_TRANSLATE" \
             "$translator" \
@@ -900,11 +1085,19 @@ run_translation() {
             "$EXEMPLAR_IDIOM" \
             "$EXEMPLAR_V2" \
             "${genre_exemplars[@]}" \
-            <<EOF
+            <<EOF || agent_status=$?
 
 ## Task
 
-Translate cues ${cue_start} through ${cue_end} of the source subtitle file.
+Translate cues ${cue_start} through ${cue_end} of the source subtitle file. **All of them, in this invocation.**
+
+$(if $stopped_early; then
+    echo "**A previous invocation stopped before the end of its range and reported the work as incomplete.** Its output up to cue $(( cue_start - 1 )) is in the draft. Continue from cue ${cue_start}. Do not re-translate earlier cues."
+    echo ""
+fi)$(if $filling_gap; then
+    echo "**You are filling a gap.** The draft already holds translated cues after cue ${cue_end}. Translate only cues ${cue_start}-${cue_end} and append them; the orchestrator restores the cue order afterwards."
+    echo ""
+fi)**Completeness is the first requirement.** A partial draft with a note that the rest "still needs translating" is a failed run: nobody picks it up after you. There is no time or token limit to stay within. If a step fails (a count check, a validation error, a script of your own), fix that step and carry on. Never shorten a batch or drop cues to make a check pass.
 
 **Source language:** ${SOURCE_LANGUAGE}
 **Translation direction:** Translate from ${SOURCE_LANGUAGE} to Dutch. Do not assume the source text is English unless the source language is English.
@@ -929,10 +1122,14 @@ python3 ${SKILL_DIR}/scripts/extract_cues.py ${SOURCE_SRT} --start N --end M --s
 \`\`\`
 This prints the source cues directly — read them from the command output. No separate Read call needed.
 
-$(if [[ $current_batch -eq 1 ]]; then
-    echo "**This is the first batch group.** Use the Write tool for the first batch, then \`cat >>\` for subsequent batches."
+Batches are cues ${cue_start}-$(( current_batch * BATCH_SIZE < cue_end ? current_batch * BATCH_SIZE : cue_end ))$( [[ $(( current_batch * BATCH_SIZE )) -lt $cue_end ]] && echo ", then each following block of ${BATCH_SIZE} up to cue ${cue_end}" ).
+
+Write complete SRT cue blocks yourself (number, timecode line copied from the source, Dutch text). Do not build the draft by pairing a list of translated lines with the source cues in a script: skipped SDH cues and merges make the counts differ, and the pairing then shifts every line.
+
+$(if $first_invocation; then
+    echo "**This is the first batch group.** Create ${draft} with the first batch, then append subsequent batches with \`cat >>\`."
 else
-    echo "**Continuing from batch $current_batch.** Append to existing ${WORK_DIR}/draft.nl.srt with \`cat >>\`."
+    echo "**Continuing from cue ${cue_start}.** Append to existing ${draft} with \`cat >>\`."
 fi)
 
 ## Cumulative Glossary
@@ -975,29 +1172,61 @@ $(cat "$CHECKPOINT_FILE")
 4. Write batch context summary after each batch to ${BATCH_CONTEXT_DIR}/batchN_context.md
 5. After each batch, update the cumulative glossary at ${GLOSSARY_FILE} (see workflow instructions)
 6. After the last batch in this group, update the checkpoint: ${CHECKPOINT_FILE}
+7. Before you finish, prove the range is covered. This must exit 0:
+\`\`\`bash
+python3 ${SKILL_DIR}/scripts/check_coverage.py ${SOURCE_SRT} ${draft} --start ${cue_start} --end ${cue_end} --tolerance-ms 0 --gap-min ${COVERAGE_GAP_MIN}$($KEEP_SDH && echo " --keep-sdh")
+\`\`\`
+   If it reports gaps, translate from \`first_missing\` and run it again. Only stop when it exits 0.
 EOF
 
-        # Write invocation handoff from last batch context of this group
-        # Uses full batch context (read by Claude, not parsed by scripts — KISS)
-        local last_ctx="${BATCH_CONTEXT_DIR}/batch${end_of_group}_context.md"
-        if [[ -f "$last_ctx" ]]; then
-            cp "$last_ctx" "$HANDOFF_FILE"
-            log "Wrote invocation handoff from batch ${end_of_group}"
-        else
-            log "WARNING: No batch context file for batch ${end_of_group} — cannot write handoff"
+        if [[ $agent_status -ne 0 ]]; then
+            log "WARNING: Translation agent exited with status ${agent_status}; checking what the draft covers"
         fi
 
-        current_batch=$(( end_of_group + 1 ))
+        # Hand the newest batch context to the next invocation
+        # (full context, read by the agent, not parsed by scripts — KISS)
+        local last_ctx
+        last_ctx="$(recent_batch_contexts 1)"
+        if [[ -n "$last_ctx" && -f "$last_ctx" ]]; then
+            cp "$last_ctx" "$HANDOFF_FILE"
+            log "Wrote invocation handoff from $(basename "$last_ctx")"
+        else
+            log "WARNING: No batch context file written — cannot write handoff"
+        fi
     done
 
     # Validate output exists
-    if [[ ! -f "${WORK_DIR}/draft.nl.srt" ]]; then
+    if [[ ! -f "$draft" ]]; then
         die "Translation phase did not produce draft.nl.srt"
     fi
 
     local output_cues
-    output_cues="$(count_cues "${WORK_DIR}/draft.nl.srt")"
-    log "Translation complete. Draft cues: $output_cues (source: $source_cues)"
+    output_cues="$(count_cues "$draft")"
+    log "COVERAGE $(coverage_json "$draft" 1 "$limit_cue" --tolerance-ms 0)"
+    if $TRANSLATION_COMPLETE; then
+        log "Translation complete. Draft cues: $output_cues (source: $source_cues) in ${invocations} invocation(s)"
+    else
+        log "Translation INCOMPLETE. Draft cues: $output_cues (source: $source_cues) after ${invocations} invocation(s)"
+    fi
+}
+
+# --stop-after-translation: the draft is the result.
+finish_after_translation() {
+    log ""
+    log "═══ Translation only (--stop-after-translation) ═══"
+    log "Draft: ${WORK_DIR}/draft.nl.srt ($(count_cues "${WORK_DIR}/draft.nl.srt") cues)"
+    exit 0
+}
+
+# Translation ended with gaps: stop before post-processing an incomplete draft.
+finish_partial_translation() {
+    log ""
+    log "═══ Pipeline complete (PARTIAL — translation incomplete) ═══"
+    log "The draft does not cover the source; see the COVERAGE line above for the gaps."
+    log "No output subtitle was written. Draft kept: ${WORK_DIR}/draft.nl.srt"
+    log "Re-run with --resume to translate the missing cues."
+    log "Logs: ${LOG_DIR}"
+    exit "$EXIT_PARTIAL"
 }
 
 # ─── Polish: Speaker Change Marker Pass ───────────────────────────────────
@@ -1160,6 +1389,15 @@ Rules:
 1. Preserve every cue number, timestamp, and cue boundary exactly.
 2. Translate only the cue text.
 3. Do not add \`[SC]\`, \`[NM]\`, comments, explanations, credits, or markdown.
+3a. Some cues must not be subtitled. For these, write the cue with the text
+    \`[SKIP]\` (nothing else) so the cue count stays the same:
+    - the title of the film or series itself (never translate a title);
+    - credits, opening or closing: "Directed by", "Starring", "A production of",
+      "Editing", "Music", names of cast, crew and production companies;
+    - song lyrics, and descriptions of sounds (laughter, applause, music);
+    - credits or adverts of whoever made the subtitle file;
+    - a broadcaster's content warning before the film starts.
+    The film is: $(basename "$VIDEO_FILE")
 4. Write the complete translated SRT to ${missing_nl_srt}. Do not write translated cues to the terminal.
 5. After writing, verify the output has exactly ${missing_count} cues.
 EOF
@@ -1170,6 +1408,15 @@ EOF
     translated_count="$(count_cues "$missing_nl_srt")"
     if [[ "$translated_count" -ne "$missing_count" ]]; then
         die "Augment missing translation cue count mismatch: expected ${missing_count}, got ${translated_count}"
+    fi
+
+    local skipped_count
+    skipped_count="$("$SKILL_DIR/scripts/run-venv.sh" "$SKILL_DIR/scripts/drop_skipped_cues.py" "$missing_nl_srt")"
+    log "Augment missing: ${skipped_count} cue(s) left out as title, credits, lyrics or noise."
+    if [[ "$skipped_count" -ge "$translated_count" ]]; then
+        checkpoint_set "Augment missing" "none (all ${translated_count} candidate cue(s) were titles, credits or noise)"
+        log "Augment missing: nothing left to add."
+        return 0
     fi
 
     "$SKILL_DIR/scripts/run-venv.sh" "$SKILL_DIR/scripts/merge_missing_subtitles.py" \
@@ -1438,8 +1685,9 @@ main() {
     # Determine starting point
     local start_group="setup"
 
-    if $SOURCE_READY; then
+    if $SOURCE_READY && ! $FRESH; then
         write_source_ready_checkpoint
+        run_source_ready_title_cards
         start_group="translation"
     fi
 
@@ -1452,6 +1700,7 @@ main() {
         if $SOURCE_READY; then
             mkdir -p "$WORK_DIR" "$BATCH_CONTEXT_DIR"
             write_source_ready_checkpoint
+            run_source_ready_title_cards
             start_group="translation"
         fi
     fi
@@ -1543,10 +1792,14 @@ main() {
         setup)
             run_setup
             run_translation
+            $TRANSLATION_COMPLETE || finish_partial_translation
+            $STOP_AFTER_TRANSLATION && finish_after_translation
             run_postprocessing
             ;;
         translation)
             run_translation
+            $TRANSLATION_COMPLETE || finish_partial_translation
+            $STOP_AFTER_TRANSLATION && finish_after_translation
             run_postprocessing
             ;;
         postprocessing)
@@ -1576,7 +1829,21 @@ main() {
     fi
 
     if $output_is_fresh && [[ "$output_cues" -gt 0 ]]; then
-        # Post-processing succeeded
+        # Post-processing succeeded. Check that nothing was lost on the way:
+        # the output must still cover the source.
+        local final_limit final_complete _rest
+        final_limit="$(coverage_limit_cue)"
+        log "COVERAGE $(coverage_json "$OUTPUT_SRT" 1 "$final_limit")"
+        read -r final_complete _rest <<<"$(coverage_summary "$OUTPUT_SRT" 1 "$final_limit")"
+        if [[ "$final_complete" != "true" ]]; then
+            log ""
+            log "═══ Pipeline complete (PARTIAL — output does not cover the source) ═══"
+            log "Output: ${OUTPUT_SRT} (${output_cues} cues); see the COVERAGE line above for the gaps."
+            log "Work dir preserved: ${WORK_DIR}"
+            log "Logs: ${LOG_DIR}"
+            exit "$EXIT_PARTIAL"
+        fi
+
         if $KEEP_WORK; then
             log "Work directory preserved (--keep-work): ${WORK_DIR}"
         else

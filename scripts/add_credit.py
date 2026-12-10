@@ -5,7 +5,7 @@ Add credit cue at the end of an SRT file.
 Usage:
     python add_credit.py <file_path> [--credit "text"] [--gap 3000] [--duration 3000] [--cps 12] [--in-place]
 
-Default credit: "Ondertiteling: c_kick/Claude"
+Default credit: "Ondertiteling: c_kick"
 Default gap: 3000ms (3 seconds after last cue)
 Default duration: 3000ms
 
@@ -14,7 +14,7 @@ Best placement would be the cue timestamp of the original credit line in the Eng
 Output (JSON):
     {
         "added": true,
-        "credit_text": "Ondertiteling: c_kick & Claude",
+        "credit_text": "Ondertiteling: c_kick",
         "cue_index": 251,
         "output_file": "subtitle.srt"
     }
@@ -26,7 +26,7 @@ import argparse
 from pathlib import Path
 from srt_utils import parse_srt_file, write_srt, Subtitle
 
-DEFAULT_CREDIT = "Ondertiteling: c_kick & Claude"
+DEFAULT_CREDIT = "Ondertiteling: c_kick"
 DEFAULT_GAP_MS = 3000
 DEFAULT_DURATION_MS = 3000
 DEFAULT_CPS = 12

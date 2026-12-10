@@ -28,6 +28,7 @@ Examples:
 import argparse
 import bisect
 import hashlib
+import tempfile
 import json
 import os
 import subprocess
@@ -46,11 +47,27 @@ import webrtcvad
 # Audio extraction
 # ---------------------------------------------------------------------------
 
+def get_cache_dir():
+    """
+    Where extracted audio is cached (150-200 MB per film).
+
+    Not /tmp: on hosts where /tmp is a tmpfs these files sit in RAM and are
+    charged to the calling service's memory limit, and nothing deletes them.
+    The orchestrator points SRT_AUDIO_CACHE_DIR at the run's work dir, so the
+    file goes when the work dir does. Without it, use disk-backed /var/tmp.
+    """
+    for candidate in (os.environ.get('SRT_AUDIO_CACHE_DIR'), '/var/tmp'):
+        if candidate and os.path.isdir(candidate) and os.access(candidate, os.W_OK):
+            return candidate
+    # Last resort (e.g. a sandbox that only allows /tmp): better than failing.
+    return tempfile.gettempdir()
+
+
 def get_cache_path(video_path):
     stat = os.stat(video_path)
     key = f'{video_path}:{stat.st_size}'.encode()
     h = hashlib.md5(key).hexdigest()[:12]
-    return f'/tmp/vad_audio_{h}.wav'
+    return os.path.join(get_cache_dir(), f'vad_audio_{h}.wav')
 
 
 def extract_audio(video_path, wav_path):
