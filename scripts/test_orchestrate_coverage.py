@@ -315,3 +315,9 @@ def test_checkpoint_values_are_written_as_data_not_as_perl_code(tmp_path):
     )
     assert not marker.exists()
     assert checkpoint.read_text() == f"# Checkpoint\n- **Source:** {nasty}\n- **Other:** keep\n"
+
+
+def test_script_exits_on_the_line_that_calls_main():
+    """An edit to the script during a run must not be read as code after main returns."""
+    last = [line for line in ORCHESTRATOR.read_text().splitlines() if line.strip()][-1]
+    assert last == 'main "$@"; exit $?'

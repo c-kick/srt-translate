@@ -1883,4 +1883,7 @@ main() {
     log "Logs: ${LOG_DIR}"
 }
 
-main "$@"
+# Keep "exit" on the same line as the call: bash reads a script as it runs, so
+# if this file is edited during a long run, anything bash would read after main
+# returns is garbage. With exit on this line it never reads further.
+main "$@"; exit $?
