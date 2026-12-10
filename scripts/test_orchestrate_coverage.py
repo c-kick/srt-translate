@@ -298,3 +298,20 @@ class TestOnScreenText:
         assert "Title cards skipped: no IMDb ID found" in result.stdout
         assert pipeline.calls()[0]["source"] == str(pipeline.source)
         assert not (pipeline.work / "source_with_title_cards.en.srt").exists()
+
+
+def test_checkpoint_values_are_written_as_data_not_as_perl_code(tmp_path):
+    """A path or title with Perl metacharacters must land in the checkpoint as is."""
+    marker = tmp_path / "executed"
+    nasty = f'x@{{[ system("touch {marker}") ]}} $HOME }} {{ \\1 &'
+    checkpoint = tmp_path / "checkpoint.md"
+    checkpoint.write_text("# Checkpoint\n- **Source:** old\n- **Other:** keep\n")
+    text = ORCHESTRATOR.read_text()
+    start = text.index("checkpoint_set() {")
+    function = text[start:text.index("\n}\n", start) + 3]
+    subprocess.run(
+        ["bash", "-c", function + '\ncheckpoint_set "Source" "$NASTY"'],
+        env={**os.environ, "CHECKPOINT_FILE": str(checkpoint), "NASTY": nasty}, check=True,
+    )
+    assert not marker.exists()
+    assert checkpoint.read_text() == f"# Checkpoint\n- **Source:** {nasty}\n- **Other:** keep\n"

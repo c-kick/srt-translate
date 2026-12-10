@@ -48,6 +48,12 @@ MIN_LINE_UP_RATE = 0.75
 # The rate only means something with enough cues to compare.
 MIN_CUES_FOR_RATE = 30
 
+# The foreign file is downloaded from the internet and its text reaches the
+# translating agent. On-screen text is short: anything long, and any absurd
+# number of cues, is not passed on.
+MAX_CARD_CHARS = 200
+MAX_CARDS = 400
+
 _TAGS = re.compile(r'<[^>]+>|\{\\[^}]*\}')
 _LYRICS = re.compile(r'[♪♫♬]|^\s*#|#\s*$')
 _BRACKETED = re.compile(r'\[[^\]]*\]|\([^)]*\)')
@@ -228,12 +234,17 @@ def find_title_cards(
         if has_matching_english_cue(english_by_start, shifted, gap_ms):
             continue
         reason = noise_reason(cue.text)
+        if not reason and len(cue.text) > MAX_CARD_CHARS:
+            reason = 'too long'
         if reason:
             dropped[reason] = dropped.get(reason, 0) + 1
             continue
         candidates.append(shifted)
 
     stats["dropped"] = dropped
+    if len(candidates) > MAX_CARDS:
+        stats["rejected"] = f"{len(candidates)} candidate cues is more than any film has on-screen text"
+        return []
     return candidates
 
 

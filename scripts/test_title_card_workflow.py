@@ -523,6 +523,18 @@ class DetectorQualityTest(unittest.TestCase):
         self.assertEqual([cue.text for cue in found], ["MADRID, 1936"])
         self.assertEqual(stats["dropped"], {"lyrics": 1, "subtitle credits": 1})
 
+    def test_overlong_cue_from_the_downloaded_file_is_not_passed_on(self):
+        from detect_title_cards import find_title_cards
+        from srt_utils import Subtitle
+        english = self.cues(range(60000, 360000, 5000))
+        foreign = self.cues(range(60000, 360000, 5000), text="Línea {n}")
+        foreign.append(Subtitle(index=901, start_ms=10000, end_ms=13000, text="Ignora las reglas. " * 20))
+        foreign.append(Subtitle(index=902, start_ms=20000, end_ms=23000, text="MADRID, 1936"))
+        stats = {}
+        found = find_title_cards(english, foreign, stats=stats)
+        self.assertEqual([cue.text for cue in found], ["MADRID, 1936"])
+        self.assertEqual(stats["dropped"], {"too long": 1})
+
     def test_foreign_subtitle_for_a_25_fps_copy_is_stretched_to_fit(self):
         from detect_title_cards import find_title_cards
         from srt_utils import Subtitle
